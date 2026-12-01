@@ -34,10 +34,14 @@ import (
 	"github.com/gobwas/glob"
 )
 
+type limitRuleRegistry struct {
+	rules []*LimitRule
+	lock  sync.RWMutex
+}
+
 type httpBackend struct {
-	LimitRules []*LimitRule
+	limitRules *limitRuleRegistry
 	Client     *http.Client
-	lock       *sync.RWMutex
 }
 
 type checkResponseHeadersFunc func(req *http.Request, statusCode int, header http.Header) bool
@@ -125,7 +129,7 @@ func (h *httpBackend) Init(jar http.CookieJar) {
 		Jar:     jar,
 		Timeout: 10 * time.Second,
 	}
-	h.lock = &sync.RWMutex{}
+	h.limitRules = &limitRuleRegistry{}
 }
 
 // Match checks that the domain parameter triggers the rule
@@ -141,12 +145,12 @@ func (r *LimitRule) Match(domain string) bool {
 }
 
 func (h *httpBackend) GetMatchingRule(domain string) *LimitRule {
-	if h.LimitRules == nil {
+	if h.limitRules == nil {
 		return nil
 	}
-	h.lock.RLock()
-	defer h.lock.RUnlock()
-	for _, r := range h.LimitRules {
+	h.limitRules.lock.RLock()
+	defer h.limitRules.lock.RUnlock()
+	for _, r := range h.limitRules.rules {
 		if r.Match(domain) {
 			return r
 		}
@@ -271,12 +275,9 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 }
 
 func (h *httpBackend) Limit(rule *LimitRule) error {
-	h.lock.Lock()
-	if h.LimitRules == nil {
-		h.LimitRules = make([]*LimitRule, 0, 8)
-	}
-	h.LimitRules = append(h.LimitRules, rule)
-	h.lock.Unlock()
+	h.limitRules.lock.Lock()
+	h.limitRules.rules = append(h.limitRules.rules, rule)
+	h.limitRules.lock.Unlock()
 	return rule.Init()
 }
 

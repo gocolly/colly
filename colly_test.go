@@ -2352,3 +2352,187 @@ func TestEscapeMultipartFieldNamePreservesInvalidUTF8(t *testing.T) {
 		t.Errorf("escapeMultipartFieldName replaced invalid UTF-8 with U+FFFD: %q", escaped)
 	}
 }
+
+// TestCloneAllowURLRevisitIndependent verifies that AllowURLRevisit on a
+// cloned Collector takes effect during redirects, independently of the
+// parent's setting.
+//
+// Previously Clone() reused the parent's *http.Client, including its
+// CheckRedirect closure — and that closure captures the *parent*
+// Collector. As a result, the clone's CheckRedirect evaluated the
+// parent's AllowURLRevisit field, so toggling AllowURLRevisit on the
+// clone had no effect on redirects: visiting a redirect endpoint twice
+// failed with "already visited" even though the clone allowed revisits.
+func TestCloneAllowURLRevisitIndependent(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	parent := NewCollector()
+	clone := parent.Clone()
+	clone.AllowURLRevisit = true
+
+	redirectURL := ts.URL + "/redirect"
+	finalURL := ts.URL + "/redirected/"
+
+	requestCount := make(map[string]int)
+	clone.OnRequest(func(r *Request) {
+		requestCount[r.URL.String()]++
+	})
+	responseCount := make(map[string]int)
+	clone.OnResponse(func(r *Response) {
+		responseCount[r.Request.URL.String()]++
+	})
+
+	for i := 0; i < 2; i++ {
+		if err := clone.Visit(redirectURL); err != nil {
+			t.Fatalf("visit %d: unexpected error: %v", i+1, err)
+		}
+	}
+	if requestCount[redirectURL] != 2 {
+		t.Errorf("redirect URL visited %d times, want 2", requestCount[redirectURL])
+	}
+	if responseCount[finalURL] != 2 {
+		t.Errorf("final URL visited %d times, want 2", responseCount[finalURL])
+	}
+
+	// Parent should keep its original (default false) AllowURLRevisit and
+	// not gain revisit semantics just because the clone toggled it.
+	if parent.AllowURLRevisit {
+		t.Error("parent.AllowURLRevisit was mutated by setting it on the clone")
+	}
+}
+
+// TestCloneSharesRobotsCacheLock verifies that a clone shares the parent's
+// robots.txt cache and the mutex protecting it. The two collectors write
+// different cache keys concurrently, which the race detector would flag if
+// they used different mutexes.
+func TestCloneSharesRobotsCacheLock(t *testing.T) {
+	parent := NewCollector()
+	clone := parent.Clone()
+
+	if clone.robotsLock != parent.robotsLock {
+		t.Fatal("clone must share the parent's robots.txt cache lock")
+	}
+
+	newServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/robots.txt" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte("User-agent: *\nDisallow:\n"))
+		}))
+	}
+
+	ts1 := newServer()
+	defer ts1.Close()
+	ts2 := newServer()
+	defer ts2.Close()
+
+	u1, err := url.Parse(ts1.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	u2, err := url.Parse(ts2.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		errs <- parent.checkRobots(u1)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		errs <- clone.checkRobots(u2)
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("checkRobots: %v", err)
+		}
+	}
+
+	if _, ok := parent.robotsMap[u1.Host]; !ok {
+		t.Errorf("parent cache missing %q", u1.Host)
+	}
+	if _, ok := clone.robotsMap[u2.Host]; !ok {
+		t.Errorf("clone cache missing %q", u2.Host)
+	}
+}
+
+// TestClonePreservesClientCheckRedirect verifies that a CheckRedirect policy
+// supplied through SetClient keeps applying to redirects followed by a clone.
+func TestClonePreservesClientCheckRedirect(t *testing.T) {
+	parent := NewCollector()
+	deny := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	parent.SetClient(&http.Client{CheckRedirect: deny})
+
+	clone := parent.Clone()
+	if clone.backend.Client.CheckRedirect == nil {
+		t.Fatal("clone lost the caller-supplied CheckRedirect policy")
+	}
+
+	req, err := http.NewRequest("GET", "http://example.com/redirected", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if err := clone.backend.Client.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("clone CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+// TestCloneSharesLimitRules verifies that rules added to either collector
+// after cloning throttle both, as they did when the whole backend was shared.
+func TestCloneSharesLimitRules(t *testing.T) {
+	parent := NewCollector()
+	clone := parent.Clone()
+
+	parentRule := &LimitRule{DomainGlob: "parent.example", Delay: time.Millisecond}
+	if err := parent.Limit(parentRule); err != nil {
+		t.Fatalf("parent.Limit: %v", err)
+	}
+	if got := clone.backend.GetMatchingRule("parent.example"); got != parentRule {
+		t.Fatal("rule added to parent after cloning is not visible to the clone")
+	}
+
+	cloneRule := &LimitRule{DomainGlob: "clone.example", Delay: time.Millisecond}
+	if err := clone.Limit(cloneRule); err != nil {
+		t.Fatalf("clone.Limit: %v", err)
+	}
+	if got := parent.backend.GetMatchingRule("clone.example"); got != cloneRule {
+		t.Fatal("rule added to clone is not visible to the parent")
+	}
+}
+
+// TestCloneLimitConcurrent exercises Clone and Limit concurrently so the race
+// detector can flag an unsynchronized read of the limit-rule registry.
+func TestCloneLimitConcurrent(t *testing.T) {
+	parent := NewCollector()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = parent.Clone()
+		}()
+		go func(i int) {
+			defer wg.Done()
+			_ = parent.Limit(&LimitRule{
+				DomainGlob: fmt.Sprintf("domain-%d.example", i),
+				Delay:      time.Millisecond,
+			})
+		}(i)
+	}
+	wg.Wait()
+}
