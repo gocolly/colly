@@ -110,11 +110,18 @@ func (w *WebDebugger) indexHandler(wr http.ResponseWriter, r *http.Request) {
  </div>
 </div>
 <script>
+function eventTpl(summary, meta) {
+  var content = $('<div class="content">').append(
+    $('<div class="summary">').text(summary),
+    $('<div class="meta">').text(meta)
+  );
+  return $('<div class="event">').append(content);
+}
 function curRequestTpl(url, started, collectorId) {
-  return '<div class="event"><div class="content"><div class="summary">' + url + '</div><div class="meta">Collector #' + collectorId + ' - ' + started + "</div></div></div>";
+  return eventTpl(url, 'Collector #' + collectorId + ' - ' + started);
 }
 function requestLogTpl(url, duration, collectorId) {
-  return '<div class="event"><div class="content"><div class="summary">' + url + '</div><div class="meta">Collector #' + collectorId + ' - ' + (duration/1000000000) + "s</div></div></div>";
+  return eventTpl(url, 'Collector #' + collectorId + ' - ' + (duration/1000000000) + 's');
 }
 function fetchStatus() {
   $.getJSON("/status", function(data) {
