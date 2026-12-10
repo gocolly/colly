@@ -16,9 +16,11 @@ package colly
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"math/rand"
 	"net/http"
@@ -232,9 +234,14 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 	}
 
 	var bodyReader io.Reader = res.Body
+	var limitedReader *io.LimitedReader
 	if bodySize > 0 {
-		bodyReader = io.LimitReader(bodyReader, int64(bodySize))
+		limitedReader = &io.LimitedReader{R: bodyReader, N: int64(bodySize)}
+		bodyReader = limitedReader
 	}
+	// decompressed records whether the body goes through a gzip reader, either
+	// net/http's transparent one or the one set up below.
+	decompressed := res.Uncompressed
 	contentEncoding := strings.ToLower(res.Header.Get("Content-Encoding"))
 	if !res.Uncompressed && (strings.Contains(contentEncoding, "gzip") || (contentEncoding == "" && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "gzip")) || (strings.HasSuffix(strings.ToLower(finalRequest.URL.Path), ".xml.gz") && res.StatusCode >= 200 && res.StatusCode < 300)) {
 		// Even if URL contains .xml.gz, it doesn't mean that we get gzip
@@ -254,6 +261,7 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 					return nil, err
 				}
 				defer bodyReader.(*gzip.Reader).Close()
+				decompressed = true
 			}
 		default:
 			return nil, err
@@ -261,13 +269,43 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 	}
 	body, err := io.ReadAll(bodyReader)
 	if err != nil {
-		return nil, err
+		if !decompressed || len(body) == 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, err
+		}
+		// A gzip stream cut short by MaxBodySize is not a truncated
+		// response, so it keeps the plain error. Using up the limit is not
+		// enough to tell: the whole body may have been exactly that long.
+		if limitedReader != nil && limitedReader.N <= 0 && !readerEnded(res.Body) {
+			return nil, err
+		}
+		// Some servers end a gzip body early (see issue #511). Keep what
+		// could be decompressed, but report the truncation so callers can
+		// tell and the cache does not store a partial page.
+		//
+		// MaxBodySize counts compressed bytes when colly decompresses the
+		// body itself, so the decoded part can be longer than the limit.
+		// Callbacks get no more than MaxBodySize bytes of it.
+		if bodySize > 0 && len(body) > bodySize {
+			body = bytes.Clone(body[:bodySize])
+		}
+		return &Response{
+			StatusCode: res.StatusCode,
+			Body:       body,
+			Headers:    &res.Header,
+		}, ErrTruncatedBody
 	}
 	return &Response{
 		StatusCode: res.StatusCode,
 		Body:       body,
 		Headers:    &res.Header,
 	}, nil
+}
+
+// readerEnded reports whether r has nothing left to read.
+func readerEnded(r io.Reader) bool {
+	var b [1]byte
+	n, err := io.ReadFull(r, b[:])
+	return n == 0 && err == io.EOF
 }
 
 func (h *httpBackend) Limit(rule *LimitRule) error {
