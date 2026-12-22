@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"sync"
 
-	whatwgUrl "github.com/nlnwa/whatwg-url/url"
+	whatwgUrl "github.com/nationallibraryofnorway/whatwg-url/url"
 
 	"github.com/gocolly/colly/v2"
 )

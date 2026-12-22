@@ -44,7 +44,7 @@ import (
 	"github.com/gocolly/colly/v2/debug"
 	"github.com/gocolly/colly/v2/storage"
 	"github.com/kennygrant/sanitize"
-	whatwgUrl "github.com/nlnwa/whatwg-url/url"
+	whatwgUrl "github.com/nationallibraryofnorway/whatwg-url/url"
 	"github.com/temoto/robotstxt"
 	"google.golang.org/appengine/urlfetch"
 )
