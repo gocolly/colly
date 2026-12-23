@@ -248,6 +248,11 @@ var (
 	ErrAbortedAfterHeaders = errors.New("Aborted after receiving response headers")
 	// ErrAbortedBeforeRequest is the error returned when OnResponseHeaders aborts the transfer.
 	ErrAbortedBeforeRequest = errors.New("Aborted before Do Request")
+	// ErrTruncatedBody is the error returned when a compressed response body
+	// ends before the end of its gzip stream. It wraps io.ErrUnexpectedEOF.
+	// The part that could be decompressed is in the Body of the Response
+	// passed to OnError callbacks.
+	ErrTruncatedBody = fmt.Errorf("truncated compressed response body: %w", io.ErrUnexpectedEOF)
 	// ErrQueueFull is the error returned when the queue is full
 	ErrQueueFull = errors.New("Queue MaxSize reached")
 	// ErrMaxRequests is the error returned when exceeding max requests
