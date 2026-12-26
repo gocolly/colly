@@ -112,9 +112,11 @@ type Collector struct {
 	// RedirectHandler allows control on how a redirect will be managed
 	// use c.SetRedirectHandler to set this value
 	redirectHandler func(req *http.Request, via []*http.Request) error
-	// clientCheckRedirect is the CheckRedirect policy of a client supplied
-	// through SetClient. Colly's own redirect checks run on top of it.
-	clientCheckRedirect func(req *http.Request, via []*http.Request) error
+	// clientSource is the http.Client supplied through SetClient, if any.
+	// Its CheckRedirect policy runs before Colly's own redirect checks and
+	// is read from the client at redirect time, so updates the caller makes
+	// after SetClient are honored by both the collector and its clones.
+	clientSource *http.Client
 	// CheckHead performs a HEAD request before every GET to pre-validate the response
 	CheckHead bool
 	// TraceHTTP enables capturing and reporting request performance for crawler tuning.
@@ -513,6 +515,7 @@ func (c *Collector) Init() {
 	jar, _ := cookiejar.New(nil)
 	c.backend.Init(jar)
 	c.backend.Client.CheckRedirect = c.checkRedirectFunc()
+	c.clientSource = nil
 	c.wg = &sync.WaitGroup{}
 	c.lock = &sync.RWMutex{}
 	c.robotsLock = &sync.RWMutex{}
@@ -1073,10 +1076,11 @@ func (c *Collector) OnScraped(f ScrapedCallback) {
 }
 
 // SetClient will override the previously set http.Client.
-// A CheckRedirect policy on the supplied client is preserved and runs before
-// Colly's own redirect checks.
+// A CheckRedirect policy on the supplied client is preserved: it runs before
+// Colly's own redirect checks and is read at redirect time, so later updates
+// made by the caller are honored.
 func (c *Collector) SetClient(client *http.Client) {
-	c.clientCheckRedirect = client.CheckRedirect
+	c.clientSource = client
 	c.backend.Client = client
 }
 
@@ -1414,6 +1418,14 @@ func (c *Collector) Limits(rules []*LimitRule) error {
 // SetRedirectHandler instructs the Collector to allow multiple downloads of the same URL
 func (c *Collector) SetRedirectHandler(f func(req *http.Request, via []*http.Request) error) {
 	c.redirectHandler = f
+	if c.clientSource != nil && c.backend.Client == c.clientSource {
+		// The active client was supplied through SetClient. Install Colly's
+		// handler on a shallow copy so the caller's client is not mutated;
+		// otherwise a later SetClient with the same client would adopt
+		// Colly's handler as the caller policy and call itself forever.
+		client := *c.backend.Client
+		c.backend.Client = &client
+	}
 	c.backend.Client.CheckRedirect = c.checkRedirectFunc()
 }
 
@@ -1474,7 +1486,7 @@ func (c *Collector) Clone() *Collector {
 		debugger:               c.debugger,
 		Async:                  c.Async,
 		redirectHandler:        c.redirectHandler,
-		clientCheckRedirect:    c.clientCheckRedirect,
+		clientSource:           c.clientSource,
 		errorCallbacks:         make([]ErrorCallback, 0, 8),
 		htmlCallbacks:          make([]*htmlCallbackContainer, 0, 8),
 		xmlCallbacks:           make([]*xmlCallbackContainer, 0, 8),
@@ -1511,10 +1523,14 @@ func (c *Collector) Clone() *Collector {
 func (c *Collector) checkRedirectFunc() func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		// Honor a policy from a client supplied through SetClient before
-		// applying Colly's own redirect checks.
-		if c.clientCheckRedirect != nil {
-			if err := c.clientCheckRedirect(req, via); err != nil {
-				return err
+		// applying Colly's own redirect checks. Read it from the source
+		// client rather than snapshotting it in SetClient, so parent and
+		// clone stay consistent when the caller updates the policy later.
+		if c.clientSource != nil {
+			if policy := c.clientSource.CheckRedirect; policy != nil {
+				if err := policy(req, via); err != nil {
+					return err
+				}
 			}
 		}
 		if err := c.checkFilters(req.URL.String(), req.URL.Hostname()); err != nil {

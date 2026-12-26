@@ -2536,3 +2536,80 @@ func TestCloneLimitConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestSetClientAfterSetRedirectHandlerNoRecursion verifies that
+// SetRedirectHandler does not write Colly's handler onto a caller-supplied
+// http.Client. If it did, passing that same client to SetClient again would
+// record Colly's handler as the caller policy, and the next redirect would
+// call the handler from itself until the stack is exhausted.
+func TestSetClientAfterSetRedirectHandlerNoRecursion(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+	client := &http.Client{}
+	c.SetClient(client)
+	c.SetRedirectHandler(func(req *http.Request, via []*http.Request) error {
+		return nil
+	})
+	if client.CheckRedirect != nil {
+		t.Fatal("SetRedirectHandler mutated the caller-supplied client's CheckRedirect")
+	}
+	c.SetClient(client)
+
+	redirected := false
+	c.OnResponse(func(r *Response) {
+		if strings.HasSuffix(r.Request.URL.String(), "/redirected/") {
+			redirected = true
+		}
+	})
+	if err := c.Visit(ts.URL + "/redirect"); err != nil {
+		t.Fatalf("Visit: %v", err)
+	}
+	if !redirected {
+		t.Fatal("redirect was not followed")
+	}
+}
+
+// TestCloneUsesUpdatedClientCheckRedirect verifies that a CheckRedirect
+// policy the caller sets on the client after SetClient is honored by a clone
+// created afterwards, matching the parent instead of a stale snapshot.
+func TestCloneUsesUpdatedClientCheckRedirect(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	parent := NewCollector()
+	client := &http.Client{}
+	parent.SetClient(client)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	clone := parent.Clone()
+	redirected := false
+	clone.OnResponse(func(r *Response) {
+		if strings.HasSuffix(r.Request.URL.String(), "/redirected/") {
+			redirected = true
+		}
+	})
+
+	if err := clone.Visit(ts.URL + "/redirect"); err == nil {
+		t.Fatal("clone.Visit succeeded, want redirect rejection error")
+	}
+	if redirected {
+		t.Fatal("clone followed a redirect its parent's updated CheckRedirect policy rejects")
+	}
+
+	parentRedirected := false
+	parent.OnResponse(func(r *Response) {
+		if strings.HasSuffix(r.Request.URL.String(), "/redirected/") {
+			parentRedirected = true
+		}
+	})
+	if err := parent.Visit(ts.URL + "/redirect"); err == nil {
+		t.Fatal("parent.Visit succeeded, want redirect rejection error")
+	}
+	if parentRedirected {
+		t.Fatal("parent followed a redirect rejected by its updated CheckRedirect policy")
+	}
+}
