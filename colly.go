@@ -112,6 +112,11 @@ type Collector struct {
 	// RedirectHandler allows control on how a redirect will be managed
 	// use c.SetRedirectHandler to set this value
 	redirectHandler func(req *http.Request, via []*http.Request) error
+	// clientSource is the http.Client supplied through SetClient, if any.
+	// Its CheckRedirect policy runs before Colly's own redirect checks and
+	// is read from the client at redirect time, so updates the caller makes
+	// after SetClient are honored by both the collector and its clones.
+	clientSource *http.Client
 	// CheckHead performs a HEAD request before every GET to pre-validate the response
 	CheckHead bool
 	// TraceHTTP enables capturing and reporting request performance for crawler tuning.
@@ -127,6 +132,7 @@ type Collector struct {
 	store                    storage.Storage
 	debugger                 debug.Debugger
 	robotsMap                map[string]*robotstxt.RobotsData
+	robotsLock               *sync.RWMutex
 	htmlCallbacks            []*htmlCallbackContainer
 	xmlCallbacks             []*xmlCallbackContainer
 	requestCallbacks         []RequestCallback
@@ -509,8 +515,10 @@ func (c *Collector) Init() {
 	jar, _ := cookiejar.New(nil)
 	c.backend.Init(jar)
 	c.backend.Client.CheckRedirect = c.checkRedirectFunc()
+	c.clientSource = nil
 	c.wg = &sync.WaitGroup{}
 	c.lock = &sync.RWMutex{}
+	c.robotsLock = &sync.RWMutex{}
 	c.robotsMap = make(map[string]*robotstxt.RobotsData)
 	c.IgnoreRobotsTxt = true
 	c.ID = atomic.AddUint32(&collectorCounter, 1)
@@ -862,9 +870,9 @@ func (c *Collector) isDomainAllowed(domain string) bool {
 }
 
 func (c *Collector) checkRobots(u *url.URL) error {
-	c.lock.RLock()
+	c.robotsLock.RLock()
 	robot, ok := c.robotsMap[u.Host]
-	c.lock.RUnlock()
+	c.robotsLock.RUnlock()
 
 	if !ok {
 		// no robots file cached
@@ -902,9 +910,9 @@ func (c *Collector) checkRobots(u *url.URL) error {
 		if err != nil {
 			return err
 		}
-		c.lock.Lock()
+		c.robotsLock.Lock()
 		c.robotsMap[u.Host] = robot
-		c.lock.Unlock()
+		c.robotsLock.Unlock()
 	}
 
 	uaGroup := robot.FindGroup(c.UserAgent)
@@ -1067,8 +1075,12 @@ func (c *Collector) OnScraped(f ScrapedCallback) {
 	c.lock.Unlock()
 }
 
-// SetClient will override the previously set http.Client
+// SetClient will override the previously set http.Client.
+// A CheckRedirect policy on the supplied client is preserved: it runs before
+// Colly's own redirect checks and is read at redirect time, so later updates
+// made by the caller are honored.
 func (c *Collector) SetClient(client *http.Client) {
+	c.clientSource = client
 	c.backend.Client = client
 }
 
@@ -1406,6 +1418,14 @@ func (c *Collector) Limits(rules []*LimitRule) error {
 // SetRedirectHandler instructs the Collector to allow multiple downloads of the same URL
 func (c *Collector) SetRedirectHandler(f func(req *http.Request, via []*http.Request) error) {
 	c.redirectHandler = f
+	if c.clientSource != nil && c.backend.Client == c.clientSource {
+		// The active client was supplied through SetClient. Install Colly's
+		// handler on a shallow copy so the caller's client is not mutated;
+		// otherwise a later SetClient with the same client would adopt
+		// Colly's handler as the caller policy and call itself forever.
+		client := *c.backend.Client
+		c.backend.Client = &client
+	}
 	c.backend.Client.CheckRedirect = c.checkRedirectFunc()
 }
 
@@ -1435,10 +1455,14 @@ func (c *Collector) Cookies(URL string) []*http.Cookie {
 }
 
 // Clone creates an exact copy of a Collector without callbacks.
-// HTTP backend, robots.txt cache and cookie jar are shared
-// between collectors.
+// The visited-URL store, robots.txt cache, cookie jar, HTTP transport and
+// limit-rule registry are shared between collectors so cookies, the
+// connection pool and throttling flow across them. The *http.Client and the
+// callback-protecting lock are independent so per-collector settings like
+// AllowURLRevisit take effect on the clone's redirects without leaking back
+// into the parent.
 func (c *Collector) Clone() *Collector {
-	return &Collector{
+	clone := &Collector{
 		AllowedDomains:         c.AllowedDomains,
 		AllowURLRevisit:        c.AllowURLRevisit,
 		CacheDir:               c.CacheDir,
@@ -1459,24 +1483,56 @@ func (c *Collector) Clone() *Collector {
 		TraceHTTP:              c.TraceHTTP,
 		Context:                c.Context,
 		store:                  c.store,
-		backend:                c.backend,
 		debugger:               c.debugger,
 		Async:                  c.Async,
 		redirectHandler:        c.redirectHandler,
+		clientSource:           c.clientSource,
 		errorCallbacks:         make([]ErrorCallback, 0, 8),
 		htmlCallbacks:          make([]*htmlCallbackContainer, 0, 8),
 		xmlCallbacks:           make([]*xmlCallbackContainer, 0, 8),
 		scrapedCallbacks:       make([]ScrapedCallback, 0, 8),
-		lock:                   c.lock,
+		lock:                   &sync.RWMutex{},
 		requestCallbacks:       make([]RequestCallback, 0, 8),
 		responseCallbacks:      make([]ResponseCallback, 0, 8),
 		robotsMap:              c.robotsMap,
+		robotsLock:             c.robotsLock,
 		wg:                     &sync.WaitGroup{},
 	}
+
+	// Independent httpBackend + http.Client so CheckRedirect closes over
+	// the clone, not the parent. Without this, the redirect handler would
+	// evaluate the parent's AllowURLRevisit and filters, so toggling those
+	// on the clone has no effect on redirects.
+	//
+	// Transport, cookie jar and Timeout are kept shared so connection
+	// pooling and session cookies continue to flow between collectors.
+	// Limit rules share the parent's registry and lock, so rules added to
+	// either collector throttle both.
+	clone.backend = &httpBackend{
+		limitRules: c.backend.limitRules,
+		Client: &http.Client{
+			Transport:     c.backend.Client.Transport,
+			Jar:           c.backend.Client.Jar,
+			Timeout:       c.backend.Client.Timeout,
+			CheckRedirect: clone.checkRedirectFunc(),
+		},
+	}
+	return clone
 }
 
 func (c *Collector) checkRedirectFunc() func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		// Honor a policy from a client supplied through SetClient before
+		// applying Colly's own redirect checks. Read it from the source
+		// client rather than snapshotting it in SetClient, so parent and
+		// clone stay consistent when the caller updates the policy later.
+		if c.clientSource != nil {
+			if policy := c.clientSource.CheckRedirect; policy != nil {
+				if err := policy(req, via); err != nil {
+					return err
+				}
+			}
+		}
 		if err := c.checkFilters(req.URL.String(), req.URL.Hostname()); err != nil {
 			return fmt.Errorf("Not following redirect to %q: %w", req.URL, err)
 		}
